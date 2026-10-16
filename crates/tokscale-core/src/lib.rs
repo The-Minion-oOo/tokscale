@@ -363,11 +363,33 @@ pub struct ModelPerformance {
     pub ms_per_1k_tokens: Option<f64>,
     pub total_duration_ms: i64,
     pub timed_tokens: i64,
+    /// Output from the same positive-duration messages as `total_duration_ms`.
+    #[serde(default)]
+    pub timed_output_tokens: i64,
+    /// Separate because consumers differ in whether reasoning is additive output.
+    #[serde(default)]
+    pub timed_reasoning_tokens: i64,
     pub sample_count: i32,
     pub token_coverage: f64,
 }
 
 impl ModelPerformance {
+    /// Keep the exact output buckets paired with the accepted timing samples.
+    pub fn record_token_breakdown(&mut self, tokens: &TokenBreakdown, duration_ms: Option<i64>) {
+        let total = positive_token_total(tokens);
+        if duration_ms.is_none_or(|duration| duration <= 0) || total <= 0 {
+            return;
+        }
+        self.record_message(total, duration_ms);
+        self.timed_output_tokens = self
+            .timed_output_tokens
+            .saturating_add(tokens.output.max(0));
+        self.timed_reasoning_tokens = self
+            .timed_reasoning_tokens
+            .saturating_add(tokens.reasoning.max(0));
+    }
+
+    /// Total-only samples do not provide output or reasoning attribution.
     pub fn record_message(&mut self, token_total: i64, duration_ms: Option<i64>) {
         let Some(duration_ms) = duration_ms else {
             return;
@@ -431,6 +453,7 @@ pub struct ParsedMessage {
     pub cache_write_1h: i64,
     pub reasoning: i64,
     pub duration_ms: Option<i64>,
+    pub performance_timing: Option<sessions::PerformanceTiming>,
     pub message_count: i32,
     pub agent: Option<SharedStr>,
     /// Cost in USD as the parser reported it. This lane applies no pricing, so
@@ -6585,7 +6608,7 @@ impl ModelUsageFold {
         entry.cost += msg.cost;
         entry
             .performance
-            .record_message(positive_token_total(&msg.tokens), msg.duration_ms);
+            .record_token_breakdown(&msg.tokens, msg.performance_duration_ms());
     }
 
     fn finish(mut self) -> Vec<ModelUsage> {
@@ -9888,6 +9911,7 @@ fn unified_to_parsed(msg: &UnifiedMessage) -> ParsedMessage {
         cache_write_1h: msg.tokens.cache_write_1h,
         reasoning: msg.tokens.reasoning,
         duration_ms: msg.duration_ms,
+        performance_timing: msg.performance_timing,
         message_count: msg.message_count,
         agent: msg.agent.clone(),
         cost: msg.cost,
@@ -10266,6 +10290,7 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         cost_source: msg.cost_source,
         service_tier: msg.service_tier.clone(),
         duration_ms: msg.duration_ms,
+        performance_timing: msg.performance_timing,
         message_count: msg.message_count,
         agent: msg.agent.clone(),
         dedup_key: None,
@@ -14232,9 +14257,93 @@ mod tests {
         let performance = &entries[0].performance;
         assert_eq!(performance.total_duration_ms, 400);
         assert_eq!(performance.timed_tokens, 200);
+        assert_eq!(performance.timed_output_tokens, 50);
+        assert_eq!(performance.timed_reasoning_tokens, 25);
         assert_eq!(performance.sample_count, 1);
         assert_eq!(performance.ms_per_1k_tokens, Some(2000.0));
         assert!((performance.token_coverage - 0.4).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_mixed_timing_output_is_exact_for_session_and_workspace_groups() {
+        let mut timed = make_workspace_message(
+            "antigravity",
+            "gemini-3-flash",
+            "google",
+            "s1",
+            0.1,
+            Some("/repo"),
+            Some("repo"),
+        );
+        timed.tokens = TokenBreakdown {
+            output: 100,
+            reasoning: 20,
+            cache_read: 1000,
+            ..Default::default()
+        };
+        timed.duration_ms = Some(1000);
+        let mut untimed = timed.clone();
+        untimed.duration_ms = None;
+        untimed.tokens = TokenBreakdown {
+            output: 100,
+            reasoning: 80,
+            ..Default::default()
+        };
+        for group in [GroupBy::ClientModel, GroupBy::ClientSession] {
+            let entries =
+                aggregate_model_usage_entries(vec![timed.clone(), untimed.clone()], &group);
+            assert_eq!(entries.len(), 1);
+            let entry = &entries[0];
+            assert_eq!(entry.output, 200);
+            assert_eq!(entry.reasoning, 100);
+            assert_eq!(entry.cost, 0.2);
+            assert_eq!(entry.performance.timed_output_tokens, 100);
+            assert_eq!(entry.performance.timed_reasoning_tokens, 20);
+            assert_eq!(entry.performance.total_duration_ms, 1000);
+            let json = serde_json::to_value(&entry.performance).unwrap();
+            assert_eq!(json["timedOutputTokens"], 100);
+            assert_eq!(json["timedReasoningTokens"], 20);
+            assert!(json.get("timed_output_tokens").is_none());
+        }
+    }
+
+    #[test]
+    fn test_timed_buckets_reject_invalid_durations_and_saturate() {
+        let tokens = TokenBreakdown {
+            output: 100,
+            reasoning: 20,
+            ..Default::default()
+        };
+        let mut performance = super::ModelPerformance::default();
+        for duration in [None, Some(0), Some(-1)] {
+            performance.record_token_breakdown(&tokens, duration);
+        }
+        performance.record_token_breakdown(&TokenBreakdown::default(), Some(1000));
+        assert_eq!(performance, super::ModelPerformance::default());
+        performance.record_token_breakdown(
+            &TokenBreakdown {
+                input: 10,
+                output: -100,
+                reasoning: -20,
+                ..Default::default()
+            },
+            Some(1000),
+        );
+        assert_eq!(performance.timed_output_tokens, 0);
+        assert_eq!(performance.timed_reasoning_tokens, 0);
+        assert_eq!(performance.total_duration_ms, 1000);
+        let large = TokenBreakdown {
+            output: i64::MAX,
+            reasoning: i64::MAX,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            performance.record_token_breakdown(&large, Some(i64::MAX));
+        }
+        assert_eq!(performance.timed_output_tokens, i64::MAX);
+        assert_eq!(performance.timed_reasoning_tokens, i64::MAX);
+        assert_eq!(performance.timed_tokens, i64::MAX);
+        assert_eq!(performance.total_duration_ms, i64::MAX);
     }
 
     #[test]
@@ -27778,8 +27887,9 @@ mod tests {
             serialized["parser_version"] = serde_json::json!(version);
             let old_entry: message_cache::CachedSourceEntry =
                 serde_json::from_value(serialized).unwrap();
-            // Freeze the envelope as well as its entry. Writing an old entry
-            // inside a current-version envelope would only test corruption.
+            // Keep the combined downstream wire layout loadable while freezing
+            // the old source-parser version. This isolates parser invalidation
+            // from envelope migration or accidental payload corruption.
             use bincode::Options;
             let parser_dir =
                 cache_home.join(".config/tokscale/cache/source-message-cache-v2/devin-cli");
@@ -27794,7 +27904,7 @@ mod tests {
             let (format, namespace, _, _): (u32, String, u32, Vec<u8>) = bincode::options()
                 .deserialize(&std::fs::read(&shards[0]).unwrap())
                 .unwrap();
-            assert_eq!(format, 11);
+            assert_eq!(format, 14);
             let payload = bincode::options().serialize(&vec![old_entry]).unwrap();
             let envelope = bincode::options()
                 .serialize(&(format, namespace, version, payload))
