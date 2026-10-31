@@ -2231,9 +2231,13 @@ fn parser_version(client: ClientId) -> u32 {
         // The parse state gained `has_entered_review_mode` and
         // `has_own_turn_context`. A finished review never rewrites its parent,
         // so a warm v19 entry would keep reporting it without the parser running.
-        // v20->v21 (downstream): request completion timing state joins the
-        // upstream review-mode state; every older layout reparses.
-        ClientId::Codex => 21,
+        // v20->v21 (downstream): request completion timing state
+        // joins the upstream review-mode state; every older layout reparses.
+        // v21->v22: explicit empty completions retain usage but no longer
+        // contribute generation performance; request timing tracks content evidence
+        // independently of missing/invalid timestamps.
+        // v22->v23: world_state model attribution reparses shipped v22 rollouts.
+        ClientId::Codex => 23,
         // v4->v5: jcode's assistant-message timestamp is now back-calculated
         // to the turn start (timestamp - tool_duration_ms) instead of using
         // the recorded (end-anchored) timestamp directly. Follow-up to #890.
@@ -5780,7 +5784,7 @@ mod tests {
     #[test]
     fn historical_codex_cache_is_stale_before_decoding_old_state() {
         let identity = CacheIdentity::for_client(ClientId::Codex);
-        assert_eq!(identity.parser_version, 21);
+        assert_eq!(identity.parser_version, 23);
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("old.bin");
         for bytes in [
@@ -7178,10 +7182,11 @@ mod tests {
         // v18->v19 re-attributes OpenCodex combo traffic to the observed
         // physical model so cached rows cannot keep the virtual selector, and
         // v19->v20 exempts `codex review` parent rollouts from missing usage,
-        // and downstream v20->v21 adds request completion timing state.
+        // downstream v20->v21 adds request completion timing state, and
+        // v21->v22 excludes explicit empty completions from performance.
         // Each bump is what stops an existing cache from replaying the old
         // rows, so it has to be asserted rather than assumed.
-        assert_eq!(parser_version(ClientId::Codex), 21);
+        assert_eq!(parser_version(ClientId::Codex), 23);
         assert_eq!(parser_version(ClientId::Claude), 2);
     }
 
@@ -8665,7 +8670,7 @@ mod tests {
         cache.save_if_dirty();
         let warm = SourceMessageCache::load();
         let cached = warm.get(identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 21);
+        assert_eq!(cached.parser_version, 23);
         assert_eq!(cached.messages, parsed);
     }
 
@@ -8773,8 +8778,8 @@ mod tests {
         let fresh_cache = SourceMessageCache::load();
         let fresh_entry = fresh_cache
             .get(identity, &source)
-            .expect("the production scan must persist a v21 replacement");
-        assert_eq!(fresh_entry.parser_version, 21);
+            .expect("the production scan must persist a v22 replacement");
+        assert_eq!(fresh_entry.parser_version, 23);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
             "the v19 replacement must carry valid incremental metadata"
@@ -8893,8 +8898,8 @@ mod tests {
         let fresh_cache = SourceMessageCache::load();
         let fresh_entry = fresh_cache
             .get(identity, &source)
-            .expect("the production scan must persist a v21 replacement");
-        assert_eq!(fresh_entry.parser_version, 21);
+            .expect("the production scan must persist a v22 replacement");
+        assert_eq!(fresh_entry.parser_version, 23);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
             "the v19 replacement must carry valid incremental metadata"
@@ -8980,13 +8985,13 @@ mod tests {
                 .count()
         };
 
-        // Cold (stale v19 entry rejected) and warm (fresh v21 entry).
+        // Cold (stale v19 entry rejected) and warm (fresh v22 entry).
         for _ in 0..2 {
             assert!(scan().is_empty());
             assert_eq!(missing_usage_warnings(), 0);
         }
         let entry = SourceMessageCache::load().get(identity, &source).unwrap();
-        assert_eq!(entry.parser_version, 21);
+        assert_eq!(entry.parser_version, 23);
         let state = &entry.codex_incremental.as_ref().unwrap().state;
         assert!(state.has_entered_review_mode);
         assert!(!state.has_own_turn_context);
