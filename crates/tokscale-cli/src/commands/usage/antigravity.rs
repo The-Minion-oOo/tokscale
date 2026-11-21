@@ -78,7 +78,7 @@ const RPC_PATH: &str = "/exa.language_server_pb.LanguageServerService/RetrieveUs
 /// second an expired deadline, and `tokio::time::timeout_at` resolves an
 /// expired deadline by polling once and dropping the task set, so the second
 /// source's requests were abandoned before a socket was opened. Neither round
-/// covers [`crate::antigravity::detect_antigravity_connections`], which is
+/// covers [`crate::antigravity::detect_legacy_antigravity_connections`], which is
 /// synchronous and carries per-socket timeouts of its own.
 ///
 /// Bounded at all because usage providers share a fan-out: whatever this
@@ -668,6 +668,7 @@ async fn probe_https_rpc(target: &CandidateTarget) -> RpcOutcome {
         TargetCsrfToken::Fallback => resolve_csrf_token(None).unwrap_or_default(),
     };
     let connection = crate::antigravity::AntigravityConnection {
+        verify_peer: false,
         pid: 0,
         port: target.port,
         csrf_token,
@@ -974,7 +975,7 @@ fn resolve_csrf_token(explicit: Option<&str>) -> Option<String> {
 ///    with verified environment credentials.
 /// 3. The CLI log, which records `listening on random port at NNNN for HTTP`
 ///    on every start. Reading one file beats enumerating processes.
-/// 4. [`crate::antigravity::detect_antigravity_connections`], which finds the
+/// 4. [`crate::antigravity::detect_legacy_antigravity_connections`], which finds the
 ///    IDE's language server. That path extracts `--csrf_token` and the declared
 ///    or listening port from the running process.
 ///
@@ -1170,7 +1171,7 @@ fn targets_from_cli_log() -> Vec<CandidateTarget> {
 
 /// Candidate targets of IDE language servers found by scanning processes.
 fn detected_targets() -> Vec<CandidateTarget> {
-    crate::antigravity::detect_antigravity_connections()
+    crate::antigravity::detect_legacy_antigravity_connections()
         .map(|connections| connections.into_iter().map(target_for_connection).collect())
         .unwrap_or_default()
 }
@@ -1577,6 +1578,7 @@ mod tests {
             crate::antigravity::RpcTransport::Https,
         );
         let target = target_for_connection(crate::antigravity::AntigravityConnection {
+            verify_peer: false,
             pid,
             port,
             csrf_token: "abcdef0123456789abcdef0123456789".to_string(),
