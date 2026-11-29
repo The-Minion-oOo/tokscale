@@ -7,7 +7,8 @@
 //!
 //! - `manifest.json` names the Session.
 //! - `messages.jsonl` is the active history: one envelope per message, whose
-//!   assistant messages carry Pi `usage` and the model that answered.
+//!   assistant messages carry Pi `usage`. Advisor results carry their own
+//!   model and token counts in `details`.
 //! - `snapshots/g<generation>--<id>.jsonl` is the whole active history as it
 //!   was before each compaction. Compaction keeps the identity of every message
 //!   it retains, so a message id is counted once across the chain.
@@ -37,7 +38,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 pub const CLIENT_ID: &str = "mcode";
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 const SESSIONS_PATH: &str = "v2/sessions";
 const SESSION_DEPTH: usize = 4;
 const ACTIVE_HISTORY: &str = "messages.jsonl";
@@ -145,7 +146,7 @@ fn named_data_dirs(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// One assistant message with usage, as extracted from a history file.
+/// One message with usage, as extracted from a history file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Row {
     message_id: String,
@@ -324,6 +325,9 @@ struct Envelope {
 #[derive(Deserialize)]
 struct HistoryMessage {
     role: String,
+    #[serde(rename = "toolName")]
+    tool_name: Option<String>,
+    details: Option<serde_json::Value>,
     #[serde(default)]
     provider: Option<String>,
     #[serde(default)]
@@ -411,19 +415,57 @@ fn read_rows(path: &Path) -> std::io::Result<Vec<Row>> {
         // An invalid byte costs only its own line.
         let line = String::from_utf8_lossy(&buf);
         let line = line.trim_start_matches('\u{feff}');
-        // Only assistant messages carry usage; skip parsing the rest.
-        if !line.contains("\"assistant\"") {
+        if !line.contains("\"assistant\"") && !line.contains("\"advisor\"") {
             continue;
         }
         let Ok(envelope) = serde_json::from_str::<Envelope>(line) else {
             continue;
         };
         let message = envelope.message;
-        if message.role != "assistant" {
-            continue;
-        }
-        let Some(tokens) = message.usage.as_ref().map(tokens_from_usage) else {
-            continue;
+        let (provider, model, tokens) = match message.role.as_str() {
+            "assistant" => {
+                let Some(tokens) = message.usage.as_ref().map(tokens_from_usage) else {
+                    continue;
+                };
+                (
+                    non_empty(message.provider).unwrap_or_default(),
+                    non_empty(message.model).unwrap_or_else(|| "unknown".into()),
+                    tokens,
+                )
+            }
+            "toolResult" if message.tool_name.as_deref() == Some("advisor") => {
+                let Some(details) = message.details else {
+                    continue;
+                };
+                let (Some(provider), Some(model), Some(input), Some(output)) = (
+                    details
+                        .get("providerId")
+                        .and_then(serde_json::Value::as_str),
+                    details.get("modelId").and_then(serde_json::Value::as_str),
+                    details
+                        .get("inputTokens")
+                        .and_then(serde_json::Value::as_i64),
+                    details
+                        .get("outputTokens")
+                        .and_then(serde_json::Value::as_i64),
+                ) else {
+                    continue;
+                };
+                let (provider, model) = (provider.trim(), model.trim());
+                if provider.is_empty() || model.is_empty() || input < 0 || output < 0 {
+                    continue;
+                }
+                (
+                    provider.to_owned(),
+                    model.to_owned(),
+                    TokenBreakdown {
+                        input,
+                        output,
+                        ..Default::default()
+                    },
+                )
+            }
+            _ => continue,
         };
         let timestamp = normalize_timestamp(
             message
@@ -439,8 +481,8 @@ fn read_rows(path: &Path) -> std::io::Result<Vec<Row>> {
         rows.push(Row {
             message_id: envelope.message_id,
             turn_id: envelope.turn_id,
-            provider: non_empty(message.provider).unwrap_or_default(),
-            model: non_empty(message.model).unwrap_or_else(|| "unknown".into()),
+            provider,
+            model,
             timestamp,
             input: tokens.input,
             output: tokens.output,
@@ -713,6 +755,33 @@ mod tests {
             guard.remove(name);
         }
         guard
+    }
+
+    #[test]
+    fn counts_advisor_usage_once_alongside_the_main_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messages.jsonl");
+        let main = assistant("main", "turn-1", 1791050552292, 704);
+        let advisor = r#"{"message_id":"advisor","turn_id":"turn-1","message":{"role":"toolResult","toolName":"advisor","timestamp":1791050552291,"details":{"providerId":"custom_provider:openai-codex","modelId":"gpt-6.1-sol","inputTokens":250,"outputTokens":20}}}"#;
+        let unrelated = advisor
+            .replace(r#""message_id":"advisor""#, r#""message_id":"ignored""#)
+            .replace(r#""toolName":"advisor""#, r#""toolName":"read""#);
+        fs::write(&path, format!("{main}\n{advisor}\n{unrelated}\n")).unwrap();
+
+        let rows = read_rows(&path).unwrap();
+        let messages = session_messages(
+            "session",
+            &SessionMetadata::default(),
+            rows.iter().cloned().chain(rows.iter().cloned()),
+            &HashSet::new(),
+        );
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].model_id, "MiniMax-M2.5");
+        assert_eq!(messages[0].tokens.input, 704);
+        assert_eq!(messages[1].model_id, "gpt-6.1-sol");
+        assert_eq!(messages[1].provider_id, "custom_provider:openai-codex");
+        assert_eq!(messages[1].tokens.total(), 270);
+        assert_eq!(messages[1].session_id, "session");
     }
 
     #[test]
