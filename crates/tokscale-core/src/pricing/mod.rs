@@ -3770,6 +3770,11 @@ pub struct PricingExplanation {
 
 /// Reports incomplete local totals without contaminating JSON stdout.
 pub fn warn_incomplete_pricing() {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED.call_once(|| crate::tui_signal::emit_or_defer_stderr("tokscale: some usage is partial, unpriced, or has stale pricing; cost totals may be incomplete. Run `tokscale pricing explain --json --no-spinner` for local billing-channel details.".into()));
+    INCOMPLETE_PRICING_WARNING.call_once(|| crate::tui_signal::emit_or_defer_stderr("tokscale: some usage is partial, unpriced, or has stale pricing; cost totals may be incomplete. Run `tokscale pricing explain --json --no-spinner` for local billing-channel details.".into()));
+}
+
+static INCOMPLETE_PRICING_WARNING: std::sync::Once = std::sync::Once::new();
+
+pub(crate) fn incomplete_pricing_warned() -> bool {
+    INCOMPLETE_PRICING_WARNING.is_completed()
 }

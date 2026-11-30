@@ -1337,8 +1337,9 @@ struct PricingWindow<'a> {
     since: Option<&'a str>,
     until: Option<&'a str>,
     timezone: bucket_tz::BucketTimezone,
-    /// Only model reports without recovery may discard historical Codex rows.
+    /// Local reports without recovery may discard historical Codex rows.
     discard_historical_codex: bool,
+    preserve_pricing_warning: bool,
 }
 
 impl<'a> PricingWindow<'a> {
@@ -1352,12 +1353,19 @@ impl<'a> PricingWindow<'a> {
             until: options.until.as_deref(),
             timezone: bucket_tz::BucketTimezone::from_scanner_settings(settings),
             discard_historical_codex: false,
+            preserve_pricing_warning: false,
         })
     }
 
     fn for_model_report(options: &'a ReportOptions, recovery_active: bool) -> Option<Self> {
         let mut window = Self::new(options, &options.scanner_settings)?;
         window.discard_historical_codex = !recovery_active;
+        Some(window)
+    }
+
+    fn for_local_graph(options: &'a ReportOptions) -> Option<Self> {
+        let mut window = Self::for_model_report(options, false)?;
+        window.preserve_pricing_warning = true;
         Some(window)
     }
 
@@ -2300,7 +2308,8 @@ fn parse_all_messages_streaming<S: MessageSink>(
             message.refresh_derived_fields();
             if pricing.is_some()
                 && !message.has_authoritative_cost()
-                && price_window.is_none_or(|window| window.matches(message))
+                && price_window
+                    .is_none_or(|window| window.preserve_pricing_warning || window.matches(message))
             {
                 apply_pricing_if_available(message, pricing);
             }
@@ -4198,18 +4207,24 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 let use_summary = codex_report_window.map(|window| {
                     let opencodex_index = opencodex_index.as_deref();
                     move |history: &message_cache::CodexHistory, fallback_timestamp| {
-                        history.rows.iter().all(|row| {
-                            let timestamp = row.timestamp.unwrap_or(fallback_timestamp);
-                            let identity = &history.identities[row.identity];
-                            !window.matches_timestamp(timestamp)
-                                && !opencodex_index.is_some_and(|index| {
-                                    index.may_claim_source(
-                                        &identity.client,
-                                        timestamp,
-                                        &identity.model,
-                                    )
-                                })
-                        })
+                        // A metadata-only hit cannot check historical prices.
+                        // With a pricing service, only skip it once this
+                        // process has already reported incomplete pricing.
+                        (!window.preserve_pricing_warning
+                            || pricing.is_none()
+                            || pricing::incomplete_pricing_warned())
+                            && history.rows.iter().all(|row| {
+                                let timestamp = row.timestamp.unwrap_or(fallback_timestamp);
+                                let identity = &history.identities[row.identity];
+                                !window.matches_timestamp(timestamp)
+                                    && !opencodex_index.is_some_and(|index| {
+                                        index.may_claim_source(
+                                            &identity.client,
+                                            timestamp,
+                                            &identity.model,
+                                        )
+                                    })
+                            })
                     }
                 });
                 let cached = source_cache.take_codex(path, use_summary);
@@ -7737,9 +7752,8 @@ async fn generate_graph_with_loaded_pricing(
         pricing,
         pricing_requirement,
     );
-    let parse_outcome = if matches!(pricing_requirement, GraphPricingRequirement::Lenient)
-        && recovery::applicable(&home_dir)
-    {
+    let local_graph = matches!(pricing_requirement, GraphPricingRequirement::Lenient);
+    let parse_outcome = if local_graph && recovery::applicable(&home_dir) {
         // Local recovery requires native-session reconciliation. Submission
         // always streams only the verifiable source messages, and so does
         // `LenientSourceOnly`, whose callers compare against what submission
@@ -7775,12 +7789,25 @@ async fn generate_graph_with_loaded_pricing(
         }
         outcome
     } else {
-        parse_all_messages_streaming_with_env_strategy(
+        // The local graph discards out-of-range rows at the sink anyway.
+        // Replay their cached Codex dedup and coverage records without loading
+        // the messages. Submission and source-verification graphs still read
+        // full sources for their provenance contracts.
+        let price_window = local_graph
+            .then(|| PricingWindow::for_local_graph(&options))
+            .flatten();
+        let mut sink = CustomPricingSink {
+            sink: &mut sink,
+            pricing,
+        };
+        parse_all_messages_streaming(
             &home_dir,
             &clients,
             pricing,
             options.use_env_roots,
             &options.scanner_settings,
+            SourceCachePolicy::Persistent,
+            price_window.as_ref(),
             &mut sink,
         )
     };
@@ -8024,6 +8051,7 @@ impl MessageSink for GraphSink<'_> {
     }
 }
 
+#[cfg(test)]
 fn parse_all_messages_streaming_with_env_strategy<S: MessageSink>(
     home_dir: &str,
     clients: &[String],
@@ -35747,8 +35775,22 @@ mod tests {
                 assert_eq!(history.rows[0].timestamp, None);
             }
 
-            let warm = runtime.block_on(get_model_report_v2(options)).unwrap();
+            let warm = runtime
+                .block_on(get_model_report_v2(options.clone()))
+                .unwrap();
             assert_same_report(&warm, &cold, "metadata-only archive still wins dedup");
+
+            let reference = runtime
+                .block_on(crate::generate_source_graph_report_v2(options.clone()))
+                .unwrap();
+            let indexed = runtime
+                .block_on(crate::generate_local_graph_report_v2(options))
+                .unwrap();
+            assert!(reference.contributions.is_empty());
+            assert!(
+                indexed.contributions.is_empty(),
+                "the archived duplicate must still win"
+            );
         }
 
         #[test]

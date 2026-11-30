@@ -1426,6 +1426,48 @@ fn write_codex_token_session(dir: &Path, name: &str, model: &str, input: i64, ou
     .unwrap();
 }
 
+#[test]
+fn bounded_graph_keeps_warm_historical_codex_pricing_warning() {
+    let home = TempDir::new().unwrap();
+    prime_pricing_cache_with_a_priced_model(home.path());
+    let sessions = home.path().join(".codex/sessions");
+    write_codex_token_session(&sessions, "older.jsonl", "fixture-unpriced", 100, 10);
+    write_codex_token_session(&sessions, "current.jsonl", "gpt-4o", 200, 20);
+    let current = sessions.join("current.jsonl");
+    let input = fs::read_to_string(&current)
+        .unwrap()
+        .replace("2026-01-01", "2026-01-02");
+    fs::write(current, input).unwrap();
+
+    let scan = || {
+        cmd_with_home(home.path())
+            .args([
+                "--offline",
+                "graph",
+                "--client",
+                "codex",
+                "--bucket-timezone",
+                "UTC",
+                "--since",
+                "2026-01-02",
+                "--until",
+                "2026-01-02",
+                "--no-spinner",
+            ])
+            .assert()
+            .success()
+    };
+    for _ in 0..2 {
+        scan().stderr(predicate::str::contains(
+            "some usage is partial, unpriced, or has stale pricing",
+        ));
+    }
+    fs::remove_file(sessions.join("older.jsonl")).unwrap();
+    scan().stderr(
+        predicate::str::contains("some usage is partial, unpriced, or has stale pricing").not(),
+    );
+}
+
 /// The V1 Cherry Studio transcript root under a sandboxed home, spelled the
 /// way `PathRoot::AppData` resolves it per platform.
 ///
