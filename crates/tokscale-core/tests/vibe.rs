@@ -494,3 +494,206 @@ fn test_vibe_scanner_skips_index_and_atomic_write_temporaries() {
         "one real session plus one legacy session"
     );
 }
+
+fn write_journal(path: &Path, events: &[serde_json::Value]) {
+    let mut lines = events.iter().map(ToString::to_string).collect::<Vec<_>>();
+    // A still-being-written record must not hide the preceding completions.
+    lines.push("{".into());
+    fs::write(path, lines.join("\n")).unwrap();
+}
+
+fn completion(sequence: u64, action: &str, time: u64) -> serde_json::Value {
+    serde_json::json!({
+        "type": "core_input",
+        "sequence": sequence,
+        "payload": {
+            "input": {
+                "determinism": {"time_unix_ms": time},
+                "command": {
+                    "type": "completion_succeeded",
+                    "action_id": action,
+                    "result": {"usage": {
+                        "input_tokens": 1200, "output_tokens": 200, "total_tokens": 1400,
+                        "cached_input_tokens": 1000, "cache_write_tokens": 20, "reasoning_tokens": 50
+                    }}
+                }
+            }
+        }
+    })
+}
+
+fn projection(sequence: u64, date: u64, calls: u64) -> serde_json::Value {
+    serde_json::json!({
+        "type": "projection_delta", "sequence": sequence,
+        "payload": {"delta": [{"op": "set_envelope", "state": {"session": {
+            "updatedAt": date,
+            "tokenUsage": {"inputTokens": 1200*calls, "outputTokens": 200*calls,
+                "cachedInputTokens": 1000*calls, "totalTokens": 1400*calls}
+        }}}]}
+    })
+}
+
+#[tokio::test]
+async fn unified_journal_splits_tokens_and_deduplicates_legacy_and_replay() {
+    let home = common::temp_home();
+    let root = home.path();
+    let date = 1795924800000;
+    let session = format!("unified/{SESSION_ID}");
+    let meta = serde_json::json!({
+        "session_id": SESSION_ID,
+        "config": {"active_model": "", "model_name": "codestral-latest"}
+    });
+    let meta_path = write_vibe_session(root, &session, &meta.to_string());
+    let journal = meta_path.parent().unwrap().join("journal");
+    fs::create_dir(&journal).unwrap();
+    write_vibe_session(
+        root,
+        "session_legacy",
+        &serde_json::json!({
+            "session_id": SESSION_ID,
+            "stats": {"steps": 5, "session_prompt_tokens": 1200, "session_completion_tokens": 200,
+                "session_cached_tokens": 1000}
+        })
+        .to_string(),
+    );
+    let first = projection(2, date, 1);
+    write_journal(
+        &journal.join("0000000000000001.jsonl"),
+        &[completion(1, "discarded-retry", date), first.clone()],
+    );
+    write_journal(
+        &journal.join("0000000000000002.jsonl"),
+        &[first, projection(3, date + 86_400_000, 2)],
+    );
+    let last_segment = journal.join("0000000000000002.jsonl");
+    let partial = projection(4, date + 86_400_000, 3);
+    let complete = fs::read_to_string(&last_segment).unwrap();
+    let prefix = complete.strip_suffix('{').unwrap();
+    fs::write(last_segment, format!("{prefix}{partial}")).unwrap();
+    let pricing = make_pricing_service();
+    for _ in 0..2 {
+        let mut rows =
+            parse_local_unified_messages_with_pricing_uncached(vibe_options(root), Some(&pricing))
+                .await
+                .unwrap();
+        rows.sort_by_key(|row| row.timestamp);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().map(|row| row.message_count).sum::<i32>(), 5);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row.model_id, "codestral-latest");
+            assert_eq!(row.timestamp, (date + index as u64 * 86_400_000) as i64);
+            assert_eq!(row.tokens.input, 200);
+            assert_eq!(row.tokens.output, 200);
+            assert_eq!(row.tokens.cache_read, 1000);
+            assert_eq!(row.tokens.cache_write, 0);
+            assert_eq!(row.tokens.reasoning, 0);
+            assert_eq!(row.tokens.total(), 1400);
+        }
+        assert_eq!(
+            parse_local_clients(vibe_options(root))
+                .unwrap()
+                .counts
+                .get(ClientId::Vibe),
+            5
+        );
+    }
+}
+
+#[tokio::test]
+async fn unified_snapshot_replaces_covered_journal_and_survives_rotation_without_meta() {
+    let home = common::temp_home();
+    let root = home.path();
+    let base = root.join(".vibe/logs/session/unified").join(SESSION_ID);
+    let journal = base.join("journal");
+    let generation = base.join("generations/0000000000000001");
+    fs::create_dir_all(&journal).unwrap();
+    fs::create_dir_all(&generation).unwrap();
+    let date = 1795924800000_u64;
+    let tail_date = date + 86_400_000;
+    let covered = journal.join("0000000000000001.jsonl");
+    write_journal(&covered, &[projection(1, date, 1)]);
+    write_journal(
+        &journal.join("0000000000000002.jsonl"),
+        &[projection(2, tail_date, 2)],
+    );
+    write_journal(
+        &journal.join("0000000000000003.jsonl"),
+        &[projection(3, tail_date, 3)],
+    );
+    fs::write(
+        base.join("CURRENT"),
+        serde_json::json!({"generation": "0000000000000001", "snapshot_sequence": 1,
+            "session_id": SESSION_ID})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        generation.join("projection-state.json"),
+        serde_json::json!({"session_id": SESSION_ID, "snapshot_sequence": 1,
+            "snapshot": {"session": {"id": SESSION_ID, "createdAt": date, "title": "Fixture",
+                "tokenUsage": {"inputTokens": 1200, "outputTokens": 200, "totalTokens": 1400,
+                    "cachedInputTokens": 1000}
+            }}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        generation.join("runtime-state.json"),
+        r#"{"session_metadata":{"active_model":"codestral-latest","cwd":"/fixture/repo"}}"#,
+    )
+    .unwrap();
+
+    let pricing = make_pricing_service();
+    for day in 0..3 {
+        if day == 1 {
+            let next_generation = base.join("generations/0000000000000002");
+            fs::create_dir(&next_generation).unwrap();
+            let mut next: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(generation.join("projection-state.json")).unwrap(),
+            )
+            .unwrap();
+            next["snapshot_sequence"] = 2.into();
+            next["snapshot"]["session"]["tokenUsage"] = projection(2, tail_date, 2)["payload"]
+                ["delta"][0]["state"]["session"]["tokenUsage"]
+                .clone();
+            fs::write(
+                next_generation.join("projection-state.json"),
+                next.to_string(),
+            )
+            .unwrap();
+            fs::copy(
+                generation.join("runtime-state.json"),
+                next_generation.join("runtime-state.json"),
+            )
+            .unwrap();
+            fs::write(
+                base.join("CURRENT"),
+                serde_json::json!({"generation": "0000000000000002",
+                "snapshot_sequence": 2, "session_id": SESSION_ID})
+                .to_string(),
+            )
+            .unwrap();
+            write_journal(&journal.join("0000000000000003.jsonl"), &[]);
+        }
+        if day == 2 {
+            fs::remove_file(&covered).unwrap();
+        }
+        let rows =
+            parse_local_unified_messages_with_pricing_uncached(vibe_options(root), Some(&pricing))
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().map(|row| row.tokens.total()).sum::<i64>(), 2800);
+        assert_eq!(
+            rows.iter().map(|row| row.tokens.cache_read).sum::<i64>(),
+            2000
+        );
+        assert!(rows.iter().any(|row| row.timestamp == tail_date as i64));
+        for row in rows {
+            assert_eq!(row.model_id, "codestral-latest");
+            assert_eq!(row.session_title.as_deref(), Some("Fixture"));
+            assert!(row.workspace_key.is_some());
+        }
+    }
+}
