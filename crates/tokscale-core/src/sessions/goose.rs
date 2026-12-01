@@ -79,8 +79,7 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
                s.model_config_json, s.provider_name, l.cost_source
         FROM usage_ledger l
         JOIN sessions s ON s.id = l.session_id
-        WHERE s.model_config_json IS NOT NULL AND TRIM(s.model_config_json) != ''
-          AND (COALESCE(l.input_tokens, 0) != 0
+        WHERE (COALESCE(l.input_tokens, 0) != 0
             OR COALESCE(l.output_tokens, 0) != 0
             OR COALESCE(l.total_tokens, 0) != 0)
     "#;
@@ -111,15 +110,13 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             return Ok(());
         }
 
-        let Some(model_id) = ledger_model
+        let model_id = ledger_model
             .as_deref()
             .map(str::trim)
             .filter(|model| !model.is_empty())
             .map(str::to_string)
             .or_else(|| model_config_json.as_deref().and_then(parse_model_config))
-        else {
-            return Ok(());
-        };
+            .unwrap_or_else(|| "unknown".to_string());
 
         let entry = ledger_dated.entry(session_id.clone()).or_insert((0, 0, 0));
         entry.0 = entry.0.saturating_add(input);
@@ -140,7 +137,7 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
                 cache_read: 0,
                 cache_write: 0,
                 cache_write_1h: 0,
-                reasoning: if total > input + output {
+                reasoning: if total > input.saturating_add(output) {
                     (total - input - output).max(0)
                 } else {
                     0
@@ -152,7 +149,7 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             billing_provider.as_deref(),
             super::BillingIdentityOrigin::ExplicitRecord,
         );
-        msg.dedup_key = Some(format!("goose:{session_id}:{ledger_id}"));
+        msg.dedup_key = Some(format!("{session_id}:ledger:{ledger_id}"));
         messages.push(msg);
         Ok(())
     });
@@ -193,14 +190,23 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             .unwrap_or(0)
             .max(0);
 
-        if subtract_ledger {
+        if subtract_ledger && ledger_all.contains_key(&session_id) {
             let (all_input, all_output, all_total) =
                 ledger_all.get(&session_id).copied().unwrap_or((0, 0, 0));
             let (dated_input, dated_output, dated_total) =
                 ledger_dated.get(&session_id).copied().unwrap_or((0, 0, 0));
-            input = input.max(all_input).saturating_sub(dated_input);
-            output = output.max(all_output).saturating_sub(dated_output);
-            total = total.max(all_total).saturating_sub(dated_total);
+            input = accumulated_input_tokens
+                .unwrap_or(0)
+                .max(all_input)
+                .saturating_sub(dated_input);
+            output = accumulated_output_tokens
+                .unwrap_or(0)
+                .max(all_output)
+                .saturating_sub(dated_output);
+            total = accumulated_total_tokens
+                .unwrap_or(0)
+                .max(all_total)
+                .saturating_sub(dated_total);
         }
 
         if input == 0 && output == 0 && total == 0 {
@@ -225,7 +231,7 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
                 // token column. We heuristically attribute any gap between the
                 // reported total and (input + output) to reasoning. This is a
                 // best-effort estimate, not a measured count.
-                reasoning: if total > input + output {
+                reasoning: if total > input.saturating_add(output) {
                     (total - input - output).max(0)
                 } else {
                     0
@@ -254,6 +260,109 @@ mod tests {
     const MODEL_JSON: &str = r#"{"model_name":"claude-sonnet-4-20250514","context_limit":200000}"#;
     const SESSION_TS: &str = "2026-07-01T12:34:56Z";
     const LEDGER_TS: i64 = 1_782_950_400;
+
+    fn create_database(db_path: &Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, model_config_json TEXT, provider_name TEXT,
+                created_at TEXT, total_tokens INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                accumulated_total_tokens INTEGER, accumulated_input_tokens INTEGER,
+                accumulated_output_tokens INTEGER
+            );
+            INSERT INTO sessions VALUES
+                ('resumed', '{"model_name":"openrouter/auto"}', 'openrouter',
+                 '2026-09-15 03:00:00', 800, 650, 150, 1500, 1200, 300),
+                ('legacy', '{"model_name":"claude-sonnet-4-20250514"}', 'anthropic',
+                 '2026-09-16 03:00:00', 50, 40, 10, NULL, NULL, NULL);
+            "#,
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn ledger_dates_calls_and_keeps_only_uncovered_legacy_usage() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("sessions.db");
+        let conn = create_database(&db_path);
+        conn.execute_batch(
+            r#"
+            CREATE TABLE usage_ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                created_timestamp INTEGER NOT NULL, model TEXT, input_tokens INTEGER,
+                output_tokens INTEGER, total_tokens INTEGER, cache_read_tokens INTEGER,
+                cache_write_tokens INTEGER, cost REAL, cost_source TEXT, is_compaction INTEGER DEFAULT 0
+            );
+            INSERT INTO usage_ledger (session_id, created_timestamp, model,
+                                      input_tokens, output_tokens, total_tokens, cost_source)
+            VALUES
+                ('resumed', unixepoch('2026-12-01 02:00:00'), NULL, 400, 100, 500, 'carried_forward'),
+                ('resumed', unixepoch('2026-12-01 03:00:00'), 'anthropic/claude-sonnet-4', 300, 75, 375, 'estimated'),
+                ('resumed', unixepoch('2026-12-01 03:00:00'), NULL, 500, 125, 625, NULL);
+            "#,
+        )
+        .unwrap();
+
+        let messages = parse_goose_sqlite(&db_path);
+        let on_december_1: Vec<_> = messages
+            .iter()
+            .filter(|msg| msg.timestamp == parse_created_at("2026-12-01 03:00:00") as i64)
+            .collect();
+        assert_eq!(on_december_1.len(), 2);
+        assert_ne!(on_december_1[0].dedup_key, on_december_1[1].dedup_key);
+        let routed = on_december_1
+            .iter()
+            .find(|msg| msg.model_id.as_ref() == "anthropic/claude-sonnet-4")
+            .unwrap();
+        assert_eq!(routed.provider_id.as_ref(), "openrouter");
+        assert!(on_december_1
+            .iter()
+            .any(|msg| msg.model_id.as_ref() == "openrouter/auto"));
+        assert_eq!(
+            on_december_1
+                .iter()
+                .map(|msg| msg.tokens.total())
+                .sum::<i64>(),
+            1000
+        );
+
+        let old_usage = messages
+            .iter()
+            .find(|msg| msg.timestamp == parse_created_at("2026-09-15 03:00:00") as i64)
+            .unwrap();
+        assert_eq!(old_usage.tokens.total(), 500);
+        assert_eq!(
+            messages.iter().map(|msg| msg.tokens.total()).sum::<i64>(),
+            1550
+        );
+    }
+
+    #[test]
+    fn database_without_ledger_keeps_legacy_counters_and_dates() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("sessions.db");
+        create_database(&db_path);
+
+        let messages = parse_goose_sqlite(&db_path);
+        assert_eq!(messages.len(), 2);
+        let resumed = messages
+            .iter()
+            .find(|msg| msg.session_id.as_ref() == "resumed")
+            .unwrap();
+        assert_eq!(
+            resumed.timestamp,
+            parse_created_at("2026-09-15 03:00:00") as i64
+        );
+        assert_eq!(resumed.tokens.total(), 1500);
+        let legacy = messages
+            .iter()
+            .find(|msg| msg.session_id.as_ref() == "legacy")
+            .unwrap();
+        assert_eq!(legacy.tokens.total(), 50);
+    }
 
     fn create_sessions_table(path: &Path) -> Connection {
         let conn = Connection::open(path).unwrap();
@@ -329,6 +438,22 @@ mod tests {
     }
 
     #[test]
+    fn dated_ledger_model_survives_missing_session_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sessions.db");
+        let conn = create_goose_db(&db_path);
+        insert_session(&conn, "session", 100, 50, 150);
+        conn.execute("UPDATE sessions SET model_config_json = NULL", [])
+            .unwrap();
+        insert_ledger(&conn, "session", 100, 50, 150, Some("estimated"));
+        let rows = parse_goose_sqlite(&db_path);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tokens.total(), 150);
+        assert_eq!(rows[0].model_id.as_ref(), "claude-sonnet-4-20250514");
+        assert_eq!(rows[0].timestamp, LEDGER_TS * 1000);
+    }
+
+    #[test]
     fn ledger_rows_use_their_own_timestamp_and_uncovered_totals_stay_on_created_at() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("sessions.db");
@@ -338,7 +463,7 @@ mod tests {
         drop(conn);
 
         let messages = parse_goose_sqlite(&db_path);
-        let dated = by_key(&messages, "goose:session-1:1");
+        let dated = by_key(&messages, "session-1:ledger:1");
         let residual = by_key(&messages, "session-1");
         assert_eq!(messages.len(), 2);
         assert_eq!(dated.timestamp, 1_782_950_400_000);
