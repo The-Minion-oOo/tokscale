@@ -409,7 +409,7 @@ define_clients!(
             fallback_relative: ".claude",
         },
         relative: "projects",
-        pattern: "*.jsonl",
+        pattern: "*.jsonl|*.jsonl.zst",
         headless: false,
         parse_local: true,
         submit_default: true
